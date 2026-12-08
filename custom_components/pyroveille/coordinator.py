@@ -137,10 +137,17 @@ class FeuxDeForetDataCoordinator(DataUpdateCoordinator[list[FireAlert]]):
                 data.get(CONF_FIRMS_SEARCH_RADIUS_KM, DEFAULT_FIRMS_SEARCH_RADIUS_KM),
             )
         )
+        self.geocode_missing = bool(
+            options.get(
+                CONF_GEOCODE_MISSING_COORDINATES,
+                data.get(CONF_GEOCODE_MISSING_COORDINATES, DEFAULT_GEOCODE_MISSING_COORDINATES),
+            )
+        )
         self.auto_projection_horizon_hours = DEFAULT_AUTO_PROJECTION_HORIZON_HOURS
         self.auto_projection_uncertainty_km = DEFAULT_AUTO_PROJECTION_UNCERTAINTY_KM
         self.auto_projection_wind_factor = DEFAULT_AUTO_PROJECTION_WIND_FACTOR
         self._seen_nearby_ids: set[str] = set()
+        self._skip_geocoding_once = True
         self.last_successful_update: datetime | None = None
         self.last_error: str | None = None
         self.local_weather: dict[str, LocalWeather] = {}
@@ -152,12 +159,7 @@ class FeuxDeForetDataCoordinator(DataUpdateCoordinator[list[FireAlert]]):
         self.client = FeuxDeForetClient(
             hass,
             options.get(CONF_API_BASE_URL, data.get(CONF_API_BASE_URL, DEFAULT_API_BASE_URL)),
-            geocode_missing=bool(
-                options.get(
-                    CONF_GEOCODE_MISSING_COORDINATES,
-                    data.get(CONF_GEOCODE_MISSING_COORDINATES, DEFAULT_GEOCODE_MISSING_COORDINATES),
-                )
-            ),
+            geocode_missing=self.geocode_missing,
         )
 
         super().__init__(
@@ -218,10 +220,15 @@ class FeuxDeForetDataCoordinator(DataUpdateCoordinator[list[FireAlert]]):
     async def _async_update_data(self) -> list[FireAlert]:
         """Fetch and filter recent fires."""
         try:
-            alerts = await self.client.async_get_recent_fires(DEFAULT_MAX_ITEMS)
+            alerts = await self.client.async_get_recent_fires(
+                DEFAULT_MAX_ITEMS,
+                geocode_missing=self.geocode_missing and not self._skip_geocoding_once,
+            )
         except FeuxDeForetApiError as err:
             self.last_error = str(err)
             raise UpdateFailed(str(err)) from err
+
+        self._skip_geocoding_once = False
 
         nearby = [self._with_distance(alert) for alert in alerts]
         nearby = [alert for alert in nearby if self._is_in_scope(alert)]
