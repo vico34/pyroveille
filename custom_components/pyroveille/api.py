@@ -74,7 +74,12 @@ class FeuxDeForetClient:
         self._geocode_cache: dict[str, tuple[float, float] | None] = {}
         self._proxy_nonce: str | None = None
 
-    async def async_get_recent_fires(self, max_items: int = DEFAULT_MAX_ITEMS) -> list[FireAlert]:
+    async def async_get_recent_fires(
+        self,
+        max_items: int = DEFAULT_MAX_ITEMS,
+        *,
+        geocode_missing: bool | None = None,
+    ) -> list[FireAlert]:
         """Fetch recent fire reports."""
         per = max(1, min(max_items, 100))
         payload = await self._request_json(f"/signalements/recent?per={per}")
@@ -100,7 +105,8 @@ class FeuxDeForetClient:
             )
         alerts = list(alerts_by_id.values())
 
-        if self._geocode_missing:
+        should_geocode = self._geocode_missing if geocode_missing is None else geocode_missing
+        if should_geocode:
             alerts = [await self._async_geocode_alert(alert) for alert in alerts]
 
         return alerts
