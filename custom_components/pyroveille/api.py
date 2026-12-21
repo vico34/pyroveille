@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import csv
 import logging
 import re
-import csv
 import unicodedata
 from datetime import datetime
 from io import StringIO
 from math import atan2, cos, degrees, radians, sin
+from time import monotonic
 from typing import Any
 from urllib.parse import urljoin
 
@@ -34,6 +35,7 @@ FEUXDEFORET_HOME_URL = "https://feuxdeforet.fr"
 FEUXDEFORET_CARTOGRAPHY_URL = "https://feuxdeforet.fr/fdf/cartographie/geojson?scope=web"
 FEUXDEFORET_AIRCRAFT_URL = "https://feuxdeforet.fr/fdf/tracker/aircraft"
 ADSB_LOL_RADIUS_URL = "https://api.adsb.lol/v2/lat/{latitude}/lon/{longitude}/dist/{radius}"
+GEOCODE_RETRY_DELAY = 15 * 60
 FRENCH_CANADAIR_REGISTRATIONS = {
     "F-ZBEO",
     "F-ZBEG",
@@ -71,14 +73,24 @@ class FeuxDeForetClient:
         self._session: ClientSession = async_get_clientsession(hass)
         self._api_base_url = api_base_url.rstrip("/")
         self._geocode_missing = geocode_missing
-        self._geocode_cache: dict[str, tuple[float, float] | None] = {}
+        self._geocode_cache: dict[str, tuple[float, float]] = {}
+        self._geocode_retry_at: dict[str, float] = {}
         self._proxy_nonce: str | None = None
 
-    async def async_get_recent_fires(self, max_items: int = DEFAULT_MAX_ITEMS) -> list[FireAlert]:
+    async def async_get_recent_fires(
+        self,
+        max_items: int = DEFAULT_MAX_ITEMS,
+        *,
+        geocode_missing: bool | None = None,
+    ) -> list[FireAlert]:
         """Fetch recent fire reports."""
         per = max(1, min(max_items, 100))
         payload = await self._request_json(f"/signalements/recent?per={per}")
-        items = payload.get("signalements") or payload.get("feux") or []
+        items = payload.get("signalements")
+        if not items and "feux" in payload:
+            items = payload["feux"]
+        if not isinstance(items, list):
+            raise FeuxDeForetApiError("Recent fire reports did not contain a list")
         alerts_by_id = {
             alert.id: alert for alert in (self._normalize_fire(item) for item in items if isinstance(item, dict))
         }
@@ -100,7 +112,8 @@ class FeuxDeForetClient:
             )
         alerts = list(alerts_by_id.values())
 
-        if self._geocode_missing:
+        should_geocode = self._geocode_missing if geocode_missing is None else geocode_missing
+        if should_geocode:
             alerts = [await self._async_geocode_alert(alert) for alert in alerts]
 
         return alerts
@@ -118,7 +131,7 @@ class FeuxDeForetClient:
                     _LOGGER.debug("FeuxDeForet cartography returned HTTP %s", response.status)
                     return []
                 data = await response.json(content_type=None)
-        except (ClientError, TimeoutError) as err:
+        except (ClientError, TimeoutError, ValueError) as err:
             _LOGGER.debug("Could not fetch FeuxDeForet cartography GeoJSON: %s", err)
             return []
 
@@ -147,7 +160,7 @@ class FeuxDeForetClient:
                 if response.status >= 400:
                     raise FeuxDeForetApiError(_http_error_message(url, response))
                 data = await response.json(content_type=None)
-        except (ClientError, TimeoutError) as err:
+        except (ClientError, TimeoutError, ValueError) as err:
             raise FeuxDeForetApiError(f"Could not fetch {url}") from err
 
         if not isinstance(data, dict):
@@ -232,12 +245,17 @@ class FeuxDeForetClient:
             return alert
 
         query = f"{alert.commune}, {alert.department or ''}, France".strip()
-        if query not in self._geocode_cache:
-            self._geocode_cache[query] = await self._async_geocode(query)
-
-        coords = self._geocode_cache[query]
+        coords = self._geocode_cache.get(query)
         if coords is None:
-            return alert
+            retry_at = self._geocode_retry_at.get(query)
+            if retry_at is not None and monotonic() < retry_at:
+                return alert
+            coords = await self._async_geocode(query)
+            if coords is None:
+                self._geocode_retry_at[query] = monotonic() + GEOCODE_RETRY_DELAY
+                return alert
+            self._geocode_retry_at.pop(query, None)
+            self._geocode_cache[query] = coords
 
         return FireAlert(
             **{
@@ -273,7 +291,7 @@ class FeuxDeForetClient:
                     _LOGGER.debug("Open-Meteo returned HTTP %s for %s,%s", response.status, latitude, longitude)
                     return None
                 data = await response.json(content_type=None)
-        except (ClientError, TimeoutError) as err:
+        except (ClientError, TimeoutError, ValueError) as err:
             _LOGGER.debug("Could not fetch local weather for %s,%s: %s", latitude, longitude, err)
             return None
 
@@ -372,7 +390,7 @@ class FeuxDeForetClient:
                 if response.status >= 400:
                     raise FeuxDeForetApiError(f"{url} returned HTTP {response.status}")
                 payload = await response.json(content_type=None)
-        except (ClientError, TimeoutError) as err:
+        except (ClientError, TimeoutError, ValueError) as err:
             raise FeuxDeForetApiError(f"Could not fetch {url}") from err
 
         items = []
@@ -408,7 +426,7 @@ class FeuxDeForetClient:
                             f"{FEUXDEFORET_AIRCRAFT_URL} returned HTTP {response.status}"
                         )
                     return await response.json(content_type=None)
-            except (ClientError, TimeoutError) as err:
+            except (ClientError, TimeoutError, ValueError) as err:
                 raise FeuxDeForetApiError(f"Could not fetch {FEUXDEFORET_AIRCRAFT_URL}") from err
         return []
 
@@ -640,7 +658,7 @@ async def _async_geocode_adresse_gouv(
                 _LOGGER.debug("Adresse API returned HTTP %s for %s", response.status, query)
                 return None
             data = await response.json(content_type=None)
-    except (ClientError, TimeoutError) as err:
+    except (ClientError, TimeoutError, ValueError) as err:
         _LOGGER.debug("Could not geocode %s with Adresse API: %s", query, err)
         return None
 
@@ -683,11 +701,11 @@ async def _async_geocode_nominatim(
                 _LOGGER.debug("Nominatim returned HTTP %s for %s", response.status, query)
                 return None
             data = await response.json(content_type=None)
-    except (ClientError, TimeoutError) as err:
+    except (ClientError, TimeoutError, ValueError) as err:
         _LOGGER.debug("Could not geocode %s: %s", query, err)
         return None
 
-    if not isinstance(data, list) or not data:
+    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
         return None
     first = data[0]
     latitude = FeuxDeForetClient._float(first.get("lat"))

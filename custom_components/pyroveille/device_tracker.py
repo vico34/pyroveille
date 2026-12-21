@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from urllib.parse import quote
 
-from homeassistant.components.device_tracker.config_entry import TrackerEntity
 from homeassistant.components.device_tracker.const import SourceType
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -13,6 +12,12 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
+
+try:
+    from homeassistant.components.device_tracker import TrackerEntity
+except ImportError:
+    # Home Assistant versions before the tracker classes were moved.
+    from homeassistant.components.device_tracker.config_entry import TrackerEntity
 
 from .const import CONF_ENTITY_RETENTION_HOURS, DEFAULT_ENTITY_RETENTION_HOURS, DOMAIN
 from .coordinator import FeuxDeForetDataCoordinator

@@ -23,6 +23,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    if any((
+        coordinator.geocode_missing,
+        coordinator.enable_projections,
+        coordinator.enable_satellite_zones and coordinator.firms_map_key,
+        coordinator.enable_aircraft_tracking,
+    )):
+        entry.async_create_background_task(
+            hass,
+            coordinator.async_request_refresh(),
+            "PyroVeille background enrichment refresh",
+        )
     entry.async_on_unload(coordinator.async_start_aircraft_tracking())
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True

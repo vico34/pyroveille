@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import logging
 import asyncio
+import logging
 from datetime import datetime
 from math import atan2, cos, degrees, radians, sin
 
@@ -137,10 +137,18 @@ class FeuxDeForetDataCoordinator(DataUpdateCoordinator[list[FireAlert]]):
                 data.get(CONF_FIRMS_SEARCH_RADIUS_KM, DEFAULT_FIRMS_SEARCH_RADIUS_KM),
             )
         )
+        self.geocode_missing = bool(
+            options.get(
+                CONF_GEOCODE_MISSING_COORDINATES,
+                data.get(CONF_GEOCODE_MISSING_COORDINATES, DEFAULT_GEOCODE_MISSING_COORDINATES),
+            )
+        )
         self.auto_projection_horizon_hours = DEFAULT_AUTO_PROJECTION_HORIZON_HOURS
         self.auto_projection_uncertainty_km = DEFAULT_AUTO_PROJECTION_UNCERTAINTY_KM
         self.auto_projection_wind_factor = DEFAULT_AUTO_PROJECTION_WIND_FACTOR
         self._seen_nearby_ids: set[str] = set()
+        self._first_refresh = True
+        self._aircraft_refresh_lock = asyncio.Lock()
         self.last_successful_update: datetime | None = None
         self.last_error: str | None = None
         self.local_weather: dict[str, LocalWeather] = {}
@@ -152,12 +160,7 @@ class FeuxDeForetDataCoordinator(DataUpdateCoordinator[list[FireAlert]]):
         self.client = FeuxDeForetClient(
             hass,
             options.get(CONF_API_BASE_URL, data.get(CONF_API_BASE_URL, DEFAULT_API_BASE_URL)),
-            geocode_missing=bool(
-                options.get(
-                    CONF_GEOCODE_MISSING_COORDINATES,
-                    data.get(CONF_GEOCODE_MISSING_COORDINATES, DEFAULT_GEOCODE_MISSING_COORDINATES),
-                )
-            ),
+            geocode_missing=self.geocode_missing,
         )
 
         super().__init__(
@@ -218,7 +221,10 @@ class FeuxDeForetDataCoordinator(DataUpdateCoordinator[list[FireAlert]]):
     async def _async_update_data(self) -> list[FireAlert]:
         """Fetch and filter recent fires."""
         try:
-            alerts = await self.client.async_get_recent_fires(DEFAULT_MAX_ITEMS)
+            alerts = await self.client.async_get_recent_fires(
+                DEFAULT_MAX_ITEMS,
+                geocode_missing=self.geocode_missing and not self._first_refresh,
+            )
         except FeuxDeForetApiError as err:
             self.last_error = str(err)
             raise UpdateFailed(str(err)) from err
@@ -226,11 +232,14 @@ class FeuxDeForetDataCoordinator(DataUpdateCoordinator[list[FireAlert]]):
         nearby = [self._with_distance(alert) for alert in alerts]
         nearby = [alert for alert in nearby if self._is_in_scope(alert)]
         nearby.sort(key=lambda alert: alert.distance_km if alert.distance_km is not None else 999999)
-        await asyncio.gather(
-            self._async_update_local_weather(nearby),
-            self._async_update_fire_hotspots(nearby),
-            self._async_update_aircraft_positions(),
-        )
+        if self._first_refresh:
+            self._first_refresh = False
+        else:
+            await asyncio.gather(
+                self._async_update_local_weather(nearby),
+                self._async_update_fire_hotspots(nearby),
+                self._async_update_aircraft_positions(),
+            )
 
         self.last_successful_update = dt_util.utcnow()
         self.last_error = None
@@ -388,12 +397,13 @@ class FeuxDeForetDataCoordinator(DataUpdateCoordinator[list[FireAlert]]):
 
     async def _async_update_aircraft_positions(self) -> None:
         """Fetch live aircraft positions."""
-        if not self.enable_aircraft_tracking:
-            self.aircraft_positions = {}
-            self.adsb_aircraft_positions = {}
-            self.last_aircraft_tracking_error = None
-            self.last_adsb_aircraft_error = None
+        if not self.enable_aircraft_tracking or self._aircraft_refresh_lock.locked():
             return
+        async with self._aircraft_refresh_lock:
+            await self._async_fetch_aircraft_positions()
+
+    async def _async_fetch_aircraft_positions(self) -> None:
+        """Update both aircraft feeds without overlapping another poll."""
         await self._async_update_adsb_aircraft_positions_if_due()
         try:
             feuxdeforet_aircraft = await self.client.async_get_aircraft_positions()
